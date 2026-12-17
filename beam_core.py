@@ -2,7 +2,7 @@
 
 Conventions: loads positive downward, x measured from the left end,
 sagging moment positive, deflection y positive upward (EI*y'' = M).
-Cantilever = fixed at x = 0, free at x = L.
+Cantilever = fixed at one end (x = 0 or x = L, see Beam.fixed_end), free at the other.
 Two-support beams have support A at x = a and support B at x = b
 (simply supported: a = 0, b = L; overhangs: 0 <= a < b <= L).
 Each of A and B can be a pin, a roller or fixed. Under vertical loads a pin and a
@@ -15,6 +15,7 @@ import numpy as np
 
 SUPPORTS = ("simply_supported", "cantilever", "overhang_one", "overhang_both")
 KINDS = ("pin", "roller", "fixed")
+FIXED_ENDS = ("left", "right")
 
 # Units used to write the worked solution. Each f* is the size of one unit in SI (m, N, Pa, m^4, m, rad).
 # The app passes the units chosen by the person; these are the defaults.
@@ -61,6 +62,7 @@ class Beam:
     moment_loads: list = field(default_factory=list)
     supports: tuple = None  # (a, b) support positions in m; None -> (0, L)
     kinds: tuple = None  # ("pin", "roller", "fixed" ...) for A and B; None -> ("pin", "roller")
+    fixed_end: str = "left"  # cantilever only: "left" (x = 0) or "right" (x = L)
 
 
 def _ab(b: Beam):
@@ -76,10 +78,15 @@ def _kinds(b: Beam):
     return tuple(b.kinds) if b.kinds else ("pin", "roller")
 
 
+def _fixed_right(b: Beam) -> bool:
+    """True for a cantilever whose fixed end is at x = L."""
+    return b.support_type == "cantilever" and b.fixed_end == "right"
+
+
 def _sups(b: Beam):
     """List of (position, is_fixed) for every support."""
     if b.support_type == "cantilever":
-        return [(0.0, True)]
+        return [(b.length_m if _fixed_right(b) else 0.0, True)]
     a, c = _ab(b)
     ka, kb = _kinds(b)
     return [(a, ka == "fixed"), (c, kb == "fixed")]
@@ -97,6 +104,8 @@ def validate(b: Beam) -> None:
         errs.append("Unsupported beam type.")
     elif b.length_m > 0:
         a, c = _ab(b)
+        if b.support_type == "cantilever" and b.fixed_end not in FIXED_ENDS:
+            errs.append("Cantilever: the fixed end must be left or right.")
         if b.support_type == "overhang_one" and not (a == 0 and 0 < c < b.length_m):
             errs.append("Overhang (one end): support B must satisfy 0 < B < L.")
         if b.support_type == "overhang_both" and not (0 < a < c < b.length_m):
@@ -261,11 +270,15 @@ def _cum(f, x):
 
 
 def double_integration(b, x, m):
-    """EI y'' = M -> integrate twice, solve C1, C2 from y(a) = 0 and y(b) = 0."""
+    """EI y'' = M -> integrate twice, solve C1, C2 from the support conditions."""
     theta = _cum(m, x)
     y = _cum(theta, x)
-    if b.support_type == "cantilever":  # y(0) = 0, theta(0) = 0
-        return y, theta
+    if b.support_type == "cantilever":
+        if _fixed_right(b):  # theta(L) = 0 and y(L) = 0
+            c1 = -theta[-1]
+            c2 = -(y[-1] + c1 * x[-1])
+            return y + c1 * x + c2, theta + c1
+        return y, theta  # y(0) = 0, theta(0) = 0
     a, c = _ab(b)
     ya, yb = np.interp([a, c], x, y)
     c1 = -(yb - ya) / (c - a)
@@ -284,7 +297,7 @@ def _tangent_dev(x, m, a):
 def moment_area(b, x, m):
     """Theorem 1: slope change = area of M/EI. Theorem 2: tangential deviation = area * lever arm."""
     if b.support_type == "cantilever":  # tangent at the fixed end is horizontal
-        return _tangent_dev(x, m, 0.0)
+        return _tangent_dev(x, m, b.length_m if _fixed_right(b) else 0.0)
     a, c = _ab(b)
     dev, dth = _tangent_dev(x, m, a)
     t_ba = np.interp(c, x, dev)
@@ -294,9 +307,13 @@ def moment_area(b, x, m):
 
 def conjugate_beam(b, x, m):
     """Load a conjugate beam with M/EI: slope = conjugate shear, deflection = conjugate moment."""
-    if b.support_type == "cantilever":  # fixed end becomes free, free end becomes fixed
+    if b.support_type == "cantilever":
         shear = _cum(m, x)
-        return _cum(shear, x), shear
+        if _fixed_right(b):  # real fixed end at x = L is free in the conjugate beam: V' = M' = 0 there
+            shear = shear - shear[-1]
+            mom = _cum(shear, x)
+            return mom - mom[-1], shear
+        return _cum(shear, x), shear  # fixed end becomes free, free end becomes fixed
     a, c = _ab(b)
     v0 = _cum(m, x)  # conjugate shear / moment with both zero at x = 0
     m0 = _cum(v0, x)
@@ -413,6 +430,8 @@ def _moment_text(b, U=None):
     sups = _sups(b)
     terms = []
     for (p, _), r in zip(sups, R):
+        if _fixed_right(b):  # the wall is at x = L, so its reaction adds nothing inside the span
+            continue
         terms.append((r / fF, "x" if p == 0 else f"⟨x − {p / fL:.3f}⟩"))
     for (p, _), mf in zip([s for s in sups if s[1]], Mf):
         if p < b.length_m - 1e-12:  # a fixed right end adds no step inside the span
@@ -441,6 +460,8 @@ def _moment_text(b, U=None):
     for m in b.moment_loads:
         if m.x_m < b.length_m - 1e-12:
             terms.append((-m.moment_Nm / (fF * fL), "" if m.x_m == 0 else f"⟨x − {m.x_m / fL:.3f}⟩⁰"))
+    if not terms:
+        terms.append((0.0, ""))
     parts = [f"{terms[0][0]:.3f}{terms[0][1]}"] + [_sg(c, body) for c, body in terms[1:]]
     return ("M(x) = " + " ".join(parts) +
             f"   ({U['F']}·{U['L']}, x in {U['L']}, ⟨ ⟩ = 0 until the bracket turns positive, ⟨ ⟩⁰ = a step)")
@@ -463,6 +484,7 @@ def method_steps(b, method, x, y, th, M, ex, U=None) -> list:
     pe = "EI·" if ei else ""
     dsym = "EIδ" if ei else "δ"
     L, cant = b.length_m, b.support_type == "cantilever"
+    fr = _fixed_right(b)
     a, c = _ab(b)
     sups, kinds = _sups(b), _kinds(b)
     has_fixed = any(f for _, f in sups)
@@ -471,8 +493,10 @@ def method_steps(b, method, x, y, th, M, ex, U=None) -> list:
     W = (r["R_A_N"] + r.get("R_B_N", 0.0)) / fF
     m = M / (b.E_Pa * b.I_m4)
     slope_t = lambda v: f"{f_slp(v):.4f} {U['S']}"
+    cant_desc = (f"cantilever, fixed at x = L = {f_len(L):g} {LL}, free end at x = 0" if fr
+                 else "cantilever, fixed at x = 0")
     desc = {"simply_supported": "simply supported, supports at x = 0 and x = L",
-            "cantilever": "cantilever, fixed at x = 0",
+            "cantilever": cant_desc,
             "overhang_one": f"overhang one end: A at x = 0, B at x = {f_len(c):g} {LL}, "
                             f"overhang {f_len(L - c):g} {LL}",
             "overhang_both": f"overhang both ends: A at x = {f_len(a):g} {LL}, B at x = {f_len(c):g} {LL}, "
@@ -488,7 +512,13 @@ def method_steps(b, method, x, y, th, M, ex, U=None) -> list:
     if not cant:
         given.append(f"Supports: A = {kinds[0]} at x = {f_len(a):g} {LL},  B = {kinds[1]} at x = {f_len(c):g} {LL}")
     steps = [{"title": "Given", "lines": given}]
-    if cant:
+    if cant and fr:
+        eq = ["ΣFy = 0  →  R_A = ΣW", f"R_A = {f_frc(r['R_A_N']):.3f} {FL}",
+              "ΣM about the wall (x = L) = 0  →  M_A = −[Σ(P·d) + Σ(W_dist·d̄) + ΣM_0]  "
+              "(d = distance from the wall)",
+              f"M_A = {f_mom(r['M_A_Nm']):.3f} {FL}·{LL} (counter-clockwise on the beam; "
+              "negative = clockwise, hogging)"]
+    elif cant:
         eq = ["ΣFy = 0  →  R_A = ΣW", f"R_A = {f_frc(r['R_A_N']):.3f} {FL}",
               "ΣM = 0  →  M_A = Σ(P·d) + Σ(W_dist·x̄) − ΣM_0",
               f"M_A = {f_mom(r['M_A_Nm']):.3f} {FL}·{LL} (hogging)"]
@@ -513,19 +543,29 @@ def method_steps(b, method, x, y, th, M, ex, U=None) -> list:
         _moment_text(b, U), f"|M|max = {f_mom(max(abs(M))):.3f} {FL}·{LL}"]})
 
     if method == "double_integration":
-        if cant:
+        if cant and not fr:
             bc = ["Fixed end: θ(0) = 0 and y(0) = 0  →  C₁ = 0, C₂ = 0"]
         else:
-            bc = [f"Support A at x = {f_len(a):g}: y({f_len(a):g}) = 0",
-                  f"Support B at x = {f_len(c):g}: y({f_len(c):g}) = 0"]
-            if has_fixed:
-                bc.append("Fixed support: θ = 0 there (already satisfied by the reactions found above)")
+            if cant:
+                bc = [f"Fixed end at x = {f_len(L):g}: θ({f_len(L):g}) = 0 and y({f_len(L):g}) = 0"]
+            else:
+                bc = [f"Support A at x = {f_len(a):g}: y({f_len(a):g}) = 0",
+                      f"Support B at x = {f_len(c):g}: y({f_len(c):g}) = 0"]
+                if has_fixed:
+                    bc.append("Fixed support: θ = 0 there (already satisfied by the reactions found above)")
             bc += ["Solve the two equations for C₁ and C₂",
                    f"C₁ = {th[0] * EIv:.4f} {FL}·{LL}²,  C₂ = {f_len(y[0]) * EIv:.4f} {FL}·{LL}³"]
         steps.append({"title": "Method: double integration", "lines": [
             "EI·y'' = M(x)", "EI·θ(x) = ∫M(x) dx + C₁", "EI·y(x) = ∫∫M(x) dx dx + C₁·x + C₂"] + bc})
     elif method == "moment_area":
-        if cant:
+        if cant and fr:
+            dev, _ = _tangent_dev(x, m, L)
+            tail = ["Tangent at the fixed end B (x = L) is horizontal  →  θ_B = 0",
+                    f"Theorem 1: θ_B − θ_A = area of the M/EI diagram from 0 to L, with θ_B = 0, "
+                    f"so {pe}θ_A = {slope_t(th[0])}",
+                    "Theorem 2 (moment about the free end A): t_A/B = ∫(M/EI)(x − x_A) dx = Σ(area × x̄_A)",
+                    f"{pe}t_A/B = {f_dsp(dev[0]):.4f} {U['D']}  (negative = below the tangent, y positive upward)"]
+        elif cant:
             dev, _ = _tangent_dev(x, m, 0.0)
             tail = ["Tangent at the fixed end A is horizontal  →  θ_A = 0",
                     f"Theorem 1: {pe}θ_B/A = area of the M/EI diagram from 0 to L = {slope_t(th[-1])}",
@@ -568,7 +608,11 @@ def method_steps(b, method, x, y, th, M, ex, U=None) -> list:
                      "Δ_C = (x_C − x_A)/(B − A) · t_B/A − t_C/A"]
         steps.append({"title": "Method: moment-area", "lines": tail})
     else:
-        if cant:
+        if cant and fr:
+            tail = ["Conjugate fixed support is at x = 0, conjugate free end at x = L",
+                    f"{pe}θ_tip = V'(0) = {slope_t(th[0])}",
+                    f"{pe}y_tip = M'(0) = {f_dsp(y[0]):.4f} {U['D']}  (y is positive upward)"]
+        elif cant:
             tail = ["Conjugate fixed support is at x = L, conjugate free end at x = 0",
                     f"{pe}θ_tip = V'(L) = ∫(M/EI) dx = {slope_t(th[-1])}",
                     f"{pe}y_tip = M'(L) = {f_dsp(y[-1]):.4f} {U['D']}  (y is positive upward)"]
@@ -623,16 +667,20 @@ def validation_table(n: int = 2001) -> list:
          [PointLoad(L / 2, P)], [], [], [], None, ("fixed", "fixed"), P * L ** 3 / (192 * EI)),
         ("Fixed-fixed (fixed+fixed), full triangular (0 → w)", "δmax = 0.001309·wL⁴ / EI", "simply_supported",
          [], [], [TriangularLoad(0, L, 0.0, w)], [], None, ("fixed", "fixed"), fix_tri_exact),
-        ("Cantilever (fixed), end point load", "δmax = PL³ / 3EI", "cantilever",
+        ("Cantilever (fixed left), end point load", "δmax = PL³ / 3EI", "cantilever",
          [PointLoad(L, P)], [], [], [], None, ("fixed",), P * L ** 3 / (3 * EI)),
-        ("Cantilever (fixed), full UDL", "δmax = wL⁴ / 8EI", "cantilever",
+        ("Cantilever (fixed left), full UDL", "δmax = wL⁴ / 8EI", "cantilever",
          [], [UDL(0, L, w)], [], [], None, ("fixed",), w * L ** 4 / (8 * EI)),
-        ("Cantilever (fixed), triangular (w at fixed end)", "δmax = wL⁴ / 30EI", "cantilever",
+        ("Cantilever (fixed left), triangular (w at fixed end)", "δmax = wL⁴ / 30EI", "cantilever",
          [], [], [TriangularLoad(0, L, w, 0.0)], [], None, ("fixed",), w * L ** 4 / (30 * EI)),
-        ("Cantilever (fixed), triangular (0 at fixed end)", "δmax = 11wL⁴ / 120EI", "cantilever",
+        ("Cantilever (fixed left), triangular (0 at fixed end)", "δmax = 11wL⁴ / 120EI", "cantilever",
          [], [], [TriangularLoad(0, L, 0.0, w)], [], None, ("fixed",), 11 * w * L ** 4 / (120 * EI)),
-        ("Cantilever (fixed), end moment load (clockwise)", "δmax = M₀L² / 2EI", "cantilever",
+        ("Cantilever (fixed left), end moment load (clockwise)", "δmax = M₀L² / 2EI", "cantilever",
          [], [], [], [MomentLoad(L, -M0)], None, ("fixed",), M0 * L ** 2 / (2 * EI)),
+        ("Cantilever (fixed right), end point load", "δmax = PL³ / 3EI", "cantilever_right",
+         [PointLoad(0, P)], [], [], [], None, ("fixed",), P * L ** 3 / (3 * EI)),
+        ("Cantilever (fixed right), full UDL", "δmax = wL⁴ / 8EI", "cantilever_right",
+         [], [UDL(0, L, w)], [], [], None, ("fixed",), w * L ** 4 / (8 * EI)),
         ("Overhang one end, tip load (l = 4 m, c = 2 m)", "δtip = Pc²(l + c) / 3EI", "overhang_one",
          [PointLoad(L, P)], [], [], [], (0.0, l1), ("pin", "roller"), P * c1 ** 2 * (l1 + c1) / (3 * EI)),
         ("Overhang both ends, tip loads (l = 3 m, c = 1.5 m)", "δtip = Pc²(3l + 2c) / 6EI", "overhang_both",
@@ -641,8 +689,10 @@ def validation_table(n: int = 2001) -> list:
     ]
     rows = []
     for name, formula, sup, pl, ud, tr, ml, pos, kds, exact in cases:
+        fe = "right" if sup == "cantilever_right" else "left"
+        sup = "cantilever" if fe == "right" else sup
         for method in METHODS:
-            got = analyze(Beam(L, E, I, sup, pl, ud, tr, ml, pos, kds), method, n)["max_deflection_mm"]
+            got = analyze(Beam(L, E, I, sup, pl, ud, tr, ml, pos, kds, fixed_end=fe), method, n)["max_deflection_mm"]
             theory_r = round(exact * 1e3, 4)
             computed_r = round(got, 4)
             err = 0.0 if theory_r == computed_r else abs(computed_r - theory_r) / abs(theory_r) * 100

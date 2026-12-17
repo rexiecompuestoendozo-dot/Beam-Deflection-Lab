@@ -1,5 +1,5 @@
-streamlit>=1.50
-plotly
+streamlit
 numpy
 pandas
+plotly
 matplotlib
