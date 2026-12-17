@@ -7,6 +7,8 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import re
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -15,7 +17,7 @@ from matplotlib.backends.backend_pdf import PdfPages
 from plotly.subplots import make_subplots
 
 from beam_core import (UDL, Beam, MomentLoad, PointLoad, TriangularLoad, analyze, validate,
-                       validation_table, values_at)
+                       values_at)
 
 NAVY, TEAL, AMBER, PAPER = "#0F2A43", "#1FB5A8", "#F5A623", "#F4F7FA"
 MATERIALS = {"Steel": 200.0, "Concrete": 30.0, "Timber": 11.0, "Aluminium": 69.0, "Custom": 200.0}  # GPa
@@ -301,13 +303,172 @@ def point_run(L, E, I, sup, pts, uds, tris, mls, method, pos, kinds, fe, xs):
     return values_at(beam, method, list(xs))
 
 
-@st.cache_data
-def validation():
-    df = pd.DataFrame(validation_table())
-    df["method"] = df["method"].str.replace("_", " ")
-    df["Status"] = ["✅ PASS" if e < 0.01 else "❌ CHECK" for e in df["error_pct"]]
-    return df.rename(columns={"case": "Case", "formula": "Formula", "method": "Method", "theory_mm": "Theory (mm)",
-                              "computed_mm": "Computed (mm)", "error_pct": "Error (%)"})
+def theory(L, sup, pos, fe, EI, pts, dist, mls, x, couple=False):
+    """Hand theory for a determinate beam (unit-load method), independent of the solver.
+    Returns the downward deflection at x (m), or the slope at x (rad) if couple is True."""
+    a, c = (0.0, L) if sup == "simply_supported" or pos is None else pos
+
+    def moment_function(points, loads, couples):
+        W = sum(f for _, f in points) + sum((w1 + w2) / 2 * (e - b) for b, e, w1, w2 in loads)
+        first = sum(p * f for p, f in points) + sum(
+            (e - b) * (w1 * (2 * b + e) + w2 * (b + 2 * e)) / 6 for b, e, w1, w2 in loads)
+        C = sum(m for _, m in couples)
+        steps = list(couples)
+        if sup != "cantilever":
+            rb = (first - a * W - C) / (c - a)
+            forces = [(a, W - rb), (c, rb)]
+        elif fe == "left":
+            forces = [(0.0, W)]
+            steps.append((0.0, first - C))  # fixing moment at the wall
+        else:
+            forces = []
+
+        def M(t):
+            v = sum(r * max(t - p, 0) for p, r in forces) - sum(f * max(t - p, 0) for p, f in points)
+            v -= sum(m for p, m in steps if t > p)
+            for b, e, w1, w2 in loads:
+                u, k = max(t - b, 0), (w2 - w1) / (e - b)
+                n = min(u, e - b)
+                v -= w1 * (u * n - n**2 / 2) + k * (u * n**2 / 2 - n**3 / 3)
+            return v
+
+        return M
+
+    real = moment_function(pts, dist, mls)
+    unit = moment_function([], [], [(x, 1.0)]) if couple else moment_function([(x, 1.0)], [], [])
+    cuts = sorted({0.0, L, a, c, x, *(p for p, _ in pts), *(p for p, _ in mls),
+                   *(v for d in dist for v in d[:2])})
+    gauss = list(zip(*np.polynomial.legendre.leggauss(5)))  # exact for these polynomials
+    total = 0.0
+    for p, q in zip(cuts, cuts[1:]):
+        for g, w in gauss:
+            t = (p + q) / 2 + g * (q - p) / 2
+            total += w * (q - p) / 2 * real(t) * unit(t)
+    return total / EI
+
+
+def hand_formula(kind, L, sup, pts, uds, tris, mls, x):
+    """Textbook formula for the common cases, otherwise the general method used."""
+    general = "Unit-load method: ∫M·m dx / EI"
+    if tris or mls or any(abs(s) > 1e-9 or abs(e - L) > 1e-9 for s, e, _ in uds):
+        return general
+    at = lambda p: all(abs(q - p) < 1e-9 for q, _ in pts)
+    if sup == "simply_supported" and at(L / 2) and (kind != "defl" or abs(x - L / 2) < 1e-6):
+        udl, point = {"slope": ("wL³/24EI", "PL²/16EI"), "defl": ("5wL⁴/384EI", "PL³/48EI")}[kind]
+    elif sup == "cantilever" and at(L):
+        udl, point = {"slope": ("wL³/6EI", "PL²/2EI"), "defl": ("wL⁴/8EI", "PL³/3EI")}[kind]
+    else:
+        return general
+    return " + ".join([udl] * bool(uds) + [point] * bool(pts))
+
+
+def case_name(L, sup, pts, uds, tris, mls, kinds, fe):
+    """Short description of the beam being calculated, e.g. 'Simply supported (pin+roller), full UDL'."""
+    if sup == "cantilever":
+        beam = f"Cantilever (fixed {fe})"
+    else:
+        beam = {"simply_supported": "Simply supported", "overhang_one": "Overhang one end",
+                "overhang_both": "Overhang both ends"}[sup]
+        beam += f" ({'+'.join(kinds or ('pin', 'roller'))})"
+    loads = []
+    for x, _ in pts:
+        central = sup == "simply_supported" and abs(x - L / 2) < 1e-6
+        loads.append("central point load" if central else "point load")
+    for a, b, _ in uds:
+        loads.append("full UDL" if abs(a) < 1e-6 and abs(b - L) < 1e-6 else "partial UDL")
+    loads += ["triangular load"] * len(tris) + ["moment load"] * len(mls)
+    names = [f"{loads.count(n)} × {n}" if loads.count(n) > 1 else n for n in dict.fromkeys(loads)]
+    return beam + ", " + " + ".join(names)
+
+
+def validation_rows(L, E, I, sup, pts, uds, tris, mls, pos, kinds, fe, U):
+    """One table for the current beam: hand theory against all three methods."""
+    d = run(L, E, I, sup, pts, uds, tris, mls, "double_integration", pos, kinds, fe, U)
+    x = d["max_deflection_at_m"]
+    EI = E * I * 0.01  # kN·m²
+    dist = [(s, e, w, w) for s, e, w in uds] + [tuple(t) for t in tris]
+    a, c = (0.0, L) if sup == "simply_supported" or pos is None else pos
+    determinate = sup == "cantilever" or "fixed" not in (kinds or ())
+
+    if sup == "cantilever":
+        ends = [("free end", L if fe == "left" else 0.0)]
+    else:
+        ends = [("A", a), ("B", c)]
+    xs = tuple(p for _, p in ends) + (x,)
+    vals = {m: point_run(L, E, I, sup, pts, uds, tris, mls, m, pos, kinds, fe, xs) for m in METHODS.values()}
+
+    W = sum(f for _, f in pts) + sum((w1 + w2) / 2 * (e - b) for b, e, w1, w2 in dist)
+    first = sum(p * f for p, f in pts) + sum(
+        (e - b) * (w1 * (2 * b + e) + w2 * (b + 2 * e)) / 6 for b, e, w1, w2 in dist)
+    C = sum(m for _, m in mls)
+    if sup == "cantilever":
+        exact_r = [("R_A", W, "ΣFy = 0")]
+    else:
+        rb = (first - a * W - C) / (c - a)
+        exact_r = [("R_A", W - rb, "ΣW − R_B"), ("R_B", rb, "ΣM about A = 0")]
+
+    rows = []
+
+    def add(name, formula, exact, got):
+        if not determinate:
+            exact, formula, err = None, "Indeterminate: no hand formula", None
+        else:
+            worst = max(abs(g - exact) for g in got)
+            err = 0.0 if worst < 1e-6 else worst / max(abs(exact), 1e-9) * 100
+        rows.append([name, formula, exact, *got, err])
+
+    fk = 1e3 / U["fF"]
+    for name, value, formula in exact_r:
+        got = d["reactions"][name + "_N"] * fk
+        add(f"{name} ({U['F']})", formula, value * fk, [got] * 3)
+    for i, (label, p) in enumerate(ends):
+        exact = theory(L, sup, pos, fe, EI, pts, dist, mls, p, couple=True) / U["fS"]
+        add(f"θ at {label} ({U['S']})", hand_formula("slope", L, sup, pts, uds, tris, mls, x), exact,
+            [vals[m][i]["slope_mrad"] * 1e-3 / U["fS"] for m in METHODS.values()])
+    exact = theory(L, sup, pos, fe, EI, pts, dist, mls, x) / U["fD"]
+    add(f"δ_max ({U['D']}) at x = {x / U['fL']:.4g} {U['L']}",
+        hand_formula("defl", L, sup, pts, uds, tris, mls, x), exact,
+        [vals[m][-1]["deflection_mm"] * 1e-3 / U["fD"] for m in METHODS.values()])
+    case = case_name(L, sup, pts, uds, tris, mls, kinds, fe)
+    return pd.DataFrame([[case, *row] for row in rows], columns=["Case", "Parameter", "Closed-form / hand formula", "Exact theory",
+                                       "Double Int.", "Moment-Area", "Conjugate Beam", "Error (%)"])
+
+
+def sub_html(text):
+    """Real subscripts: R_A, θ at A -> R<sub>A</sub>, θ<sub>A</sub>; δ_max -> δ<sub>max</sub>; ΣFy -> ΣF<sub>y</sub>."""
+    text = text.replace("ΣFy", "ΣF<sub>y</sub>")
+    text = re.sub(r"ΣM about ([AB])\b", r"ΣM<sub>\1</sub>", text)
+    return re.sub(r"([RMδθ])(?:_| at )(max|free end|[AB])\b", r"\1<sub>\2</sub>", text)
+
+
+def validation_html(df):
+    """The validation table as an HTML table (st.dataframe cannot show subscripts)."""
+    def cell(name, v):
+        if not isinstance(v, str):
+            v = "—" if pd.isna(v) else f"{v:.2f}%" if name == "Error (%)" else f"{v:.4f}"
+        return sub_html(v)
+
+    shown = pd.DataFrame([[cell(c, v) for c, v in zip(df.columns, row)] for row in df.itertuples(index=False)],
+                         columns=df.columns)
+    return shown.to_html(escape=False, index=False, border=0, justify="center")
+
+
+TOOLBAR_CSS = """<style>
+.st-key-vtools {display: flex; justify-content: flex-end; margin-bottom: 6px;}
+.st-key-vtools [data-testid="stHorizontalBlock"] {
+  width: auto; flex-wrap: nowrap; gap: 0; padding: 2px 6px; background: #fff; border-radius: 10px;
+  box-shadow: 0 1px 6px rgba(15, 42, 67, .15);}
+.st-key-vtools [data-testid="stColumn"] {width: auto; min-width: 0; flex: 0 0 auto;}
+.st-key-vtools button {border: none; background: transparent; box-shadow: none; min-height: 2rem;
+  padding: 0 .5rem; color: #5b6b7c;}
+.st-key-vtools button:hover {background: #eef1f5; color: #0F2A43;}
+.st-key-vtools [data-testid="stPopoverBody"] {padding: .5rem .9rem;}
+</style>"""
+
+
+@st.dialog("Method validation", width="large")
+def full_table(html):
+    st.markdown(html, unsafe_allow_html=True)
 
 
 CFG = {"displayModeBar": False}
@@ -762,5 +923,39 @@ with t_steps:
                        file_name="beam_deflection_report.pdf", mime="application/pdf", icon=":material/download:")
 
 with t_val:
-    st.caption("All three analytical methods compared against standard closed-form textbook solutions:")
-    st.dataframe(validation(), hide_index=True, width="stretch")
+    st.markdown("**Validation of the current beam: hand theory against the three methods**")
+    table = validation_rows(span, E, inertia, sup, tuple(points), tuple(udls), tuple(tris), tuple(mls),
+                            pos, kinds, fe, U)
+    cols = list(table.columns)
+    st.session_state.setdefault("vcol_all", True)
+    for c in cols:
+        st.session_state.setdefault(f"vcol_{c}", True)
+
+    def pick_all():
+        for c in cols:
+            st.session_state[f"vcol_{c}"] = st.session_state["vcol_all"]
+
+    def pick_one():
+        st.session_state["vcol_all"] = all(st.session_state[f"vcol_{c}"] for c in cols)
+
+    st.markdown(TOOLBAR_CSS, unsafe_allow_html=True)
+    with st.container(key="vtools"):
+        t1, t2, t3, t4 = st.columns(4, vertical_alignment="center")
+        with t1.popover("", icon=":material/visibility:", help="Show or hide columns"):
+            st.checkbox("Select all", key="vcol_all", on_change=pick_all)
+            st.divider()
+            for c in cols:
+                st.checkbox(c, key=f"vcol_{c}", on_change=pick_one)
+        t2.download_button("", data=table.to_csv(index=False).encode("utf-8-sig"), file_name="method_validation.csv",
+                           mime="text/csv", icon=":material/download:", help="Download as CSV")
+        with t3.popover("", icon=":material/search:", help="Search"):
+            query = st.text_input("Search", placeholder="Search", key="vsearch")
+        expand = t4.button("", icon=":material/fullscreen:", help="Full screen", key="vfull")
+    keep = [c for c in cols if st.session_state[f"vcol_{c}"]]
+    shown = table[keep] if keep else table
+    if query:
+        shown = shown[shown.astype(str).apply(lambda col: col.str.contains(query, case=False)).any(axis=1)]
+    html = validation_html(shown)
+    if expand:
+        full_table(html)
+    st.markdown(html, unsafe_allow_html=True)
