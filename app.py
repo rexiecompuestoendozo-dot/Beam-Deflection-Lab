@@ -20,10 +20,11 @@ from beam_core import (UDL, Beam, MomentLoad, PointLoad, TriangularLoad, analyze
 NAVY, TEAL, AMBER, PAPER = "#0F2A43", "#1FB5A8", "#F5A623", "#F4F7FA"
 MATERIALS = {"Steel": 200.0, "Concrete": 30.0, "Timber": 11.0, "Aluminium": 69.0, "Custom": 200.0}  # GPa
 SUPPORTS = {"Simply supported": "simply_supported",
-            "Cantilever (fixed at left)": "cantilever",
+            "Cantilever": "cantilever",
             "Overhang (one end)": "overhang_one",
             "Overhang (both ends)": "overhang_both"}
 SUPPORT_KINDS = ["Pin", "Roller", "Fixed"]
+FIXED_ENDS = ["Left", "Right"]  # cantilever: which end is fixed
 METHODS = {"Double integration": "double_integration", "Moment-area": "moment_area",
            "Conjugate beam": "conjugate_beam"}
 THEORY = {
@@ -252,10 +253,10 @@ def support_pos(sup, L, ob, sa, sb):
             "overhang_both": (sa, sb)}.get(sup)
 
 
-def support_list(sup, pos, kinds):
-    """[(x, kind)] for every support, kind in pin / roller / fixed."""
+def support_list(sup, pos, kinds, L=None, fe="left"):
+    """[(x, kind)] for every support, kind in pin / roller / fixed. A cantilever wall is at 0 or at L."""
     if sup == "cantilever":
-        return [(0.0, "fixed")]
+        return [(0.0 if fe == "left" else L, "fixed")]
     return list(zip(pos, kinds))
 
 
@@ -270,7 +271,13 @@ def set_kind(i):
         st.session_state.kinds[i] = v.lower()
 
 
-def make_beam(L, E, I, sup, pts, uds, tris, mls, pos, kinds):
+def set_fixed_end():
+    v = st.session_state.get("fixed_end")
+    if v:
+        st.session_state.fe = v.lower()
+
+
+def make_beam(L, E, I, sup, pts, uds, tris, mls, pos, kinds, fe="left"):
     """Beam in SI from the solver-unit values (m, kN, kN/m, kN·m, GPa, cm⁴). Moments: counter-clockwise +."""
     return Beam(
         L, E * 1e9, I * 1e-8, sup,
@@ -278,19 +285,19 @@ def make_beam(L, E, I, sup, pts, uds, tris, mls, pos, kinds):
         [UDL(s, e, w * 1e3) for s, e, w in uds],
         [TriangularLoad(s, e, w1 * 1e3, w2 * 1e3) for s, e, w1, w2 in tris],
         [MomentLoad(x, m * 1e3) for x, m in mls],
-        supports=pos, kinds=kinds,
+        supports=pos, kinds=kinds, fixed_end=fe,
     )
 
 
 @st.cache_data(show_spinner=False)
-def run(L, E, I, sup, pts, uds, tris, mls, method, pos, kinds, units=None):
-    beam = make_beam(L, E, I, sup, pts, uds, tris, mls, pos, kinds)
+def run(L, E, I, sup, pts, uds, tris, mls, method, pos, kinds, fe, units=None):
+    beam = make_beam(L, E, I, sup, pts, uds, tris, mls, pos, kinds, fe)
     return analyze(beam, method, units=units)
 
 
 @st.cache_data(show_spinner=False)
-def point_run(L, E, I, sup, pts, uds, tris, mls, method, pos, kinds, xs):
-    beam = make_beam(L, E, I, sup, pts, uds, tris, mls, pos, kinds)
+def point_run(L, E, I, sup, pts, uds, tris, mls, method, pos, kinds, fe, xs):
+    beam = make_beam(L, E, I, sup, pts, uds, tris, mls, pos, kinds, fe)
     return values_at(beam, method, list(xs))
 
 
@@ -306,7 +313,7 @@ def validation():
 CFG = {"displayModeBar": False}
 
 
-def sketch(L, sup, points, udls, pos, kinds, sel=None, marks=(), U=None, tris=(), mls=()):
+def sketch(L, sup, points, udls, pos, kinds, sel=None, marks=(), U=None, tris=(), mls=(), fe="left"):
     """Clickable drawing: triangle = pin, circle = roller, thick hatched wall = fixed.
     Geometry and loads come in SI-based units (m, kN, kN/m, kN·m); the labels are written in the chosen units."""
     U = U or make_units("m", "kN", "GPa", "cm⁴", "mm", "mrad")
@@ -319,7 +326,7 @@ def sketch(L, sup, points, udls, pos, kinds, sel=None, marks=(), U=None, tris=()
         shapes.append(dict(type="line", x0=x0, y0=y0, x1=x1, y1=y1, line=dict(color=color, width=w)))
 
     seg(0, 0, L, 0, 7)
-    sl = support_list(sup, pos, kinds)
+    sl = support_list(sup, pos, kinds, L, fe)
     half = 0.035 * L
     for (px, kind), lab in zip(sl, "AB"):
         if kind == "pin":
@@ -429,7 +436,7 @@ def stacked(D, U):
     return fig
 
 
-def deformed(D, L, sup, pos, kinds, pv, U):
+def deformed(D, L, sup, pos, kinds, pv, U, fe="left"):
     """Elastic curve in display units; L and pos are in the display length unit."""
     k = U["fD"] / U["fL"]  # one deflection unit expressed in length units
     peak = max(max(abs(v) for v in D["deflection_mm"]) * k, 1e-12 * L)
@@ -437,7 +444,7 @@ def deformed(D, L, sup, pos, kinds, pv, U):
     fig = go.Figure([go.Scatter(x=[0, L], y=[0, 0], name="Undeformed", line=dict(color=NAVY, dash="dot")),
                      go.Scatter(x=D["x"], y=[v * k * scale for v in D["deflection_mm"]], name="Elastic curve",
                                 line=dict(color=TEAL, width=5))])
-    sl = support_list(sup, pos, kinds)
+    sl = support_list(sup, pos, kinds, L, fe)
     shapes = {"pin": "triangle-up", "roller": "circle", "fixed": "square"}
     fig.add_trace(go.Scatter(x=[p for p, _ in sl], y=[0] * len(sl), mode="markers", name="Supports", marker=dict(
         color=AMBER, size=14, symbol=[shapes[kd] for _, kd in sl], line=dict(color=NAVY, width=1))))
@@ -488,12 +495,11 @@ def pdf_report(D, info, method, U):
 st.set_page_config(page_title="Beam Deflection Lab", page_icon="📐", layout="wide")
 st.markdown("""<style>
 .block-container, [data-testid='stMainBlockContainer'] {max-width: 1400px; margin: auto;}
-.st-key-drawing {position: sticky; top: 3.5rem; z-index: 5;}
-[data-testid='stColumn']:has(.st-key-drawing) > div {height: 100%;}
-@media (min-width: 641px) {.st-key-calc_bottom {display: none;}}
+@media (min-width: 641px) {
+  .st-key-calc_bottom {display: none;}
+}
 @media (max-width: 640px) {
   .st-key-calc_top {display: none;}
-  .st-key-drawing {position: static;}
   [data-testid='stColumn']:has(.st-key-drawing) {order: -1;}
   .block-container, [data-testid='stMainBlockContainer'] {padding: 1rem 0.75rem !important;}
 }
@@ -510,7 +516,11 @@ st.caption("Set the beam and loads, choose a method, then press Calculate.")
 
 left, right = st.columns([5, 6], gap="large")
 with right:
-    drawing = st.container(key="drawing", border=True)
+    drawing = st.container(key="drawing")  # invisible wrapper, moves this column first on phones
+    with drawing:  # slots in display order; each is filled further down the script
+        draw_area = st.container(border=True)
+        qp_area = st.container(border=True, key="qpbox")
+        calc_area = st.container()
 with left:
     with st.expander("Units"):
         pcols = st.columns(len(PRESETS))
@@ -540,7 +550,11 @@ with left:
         st.toggle("EI unknown (constant): show EIδ and EIθ", key="ei_mode",
                   help="Use this when the problem gives no E and I. Results are shown as EIδ and EIθ, "
                        f"in {uf}·{ul}³ and {uf}·{ul}².")
+        if st.session_state.get("support") not in SUPPORTS:  # old saved name (before the rename)
+            st.session_state.pop("support", None)
         support = st.segmented_control("Beam type", list(SUPPORTS), key="support", width="stretch") or list(SUPPORTS)[0]
+        # the fixed end is chosen under the live drawing and kept in session state
+        fe = st.session_state.setdefault("fe", "left") if support == "Cantilever" else "left"
         c1, c2 = st.columns(2)
         span = c1.number_input(f"Span ({ul})", min_value=0.0, step=STEP_L[ul], format=FMT3, key="span")
         material = c2.selectbox("Material", list(MATERIALS))
@@ -559,7 +573,7 @@ with left:
             sb = s2.number_input(f"Support B position ({ul})", min_value=0.0,
                                  step=STEP_L[ul], format=FMT3, key="sb", **first("sb", r3(span * 0.8)))
 
-        kinds = ("fixed",) if support == "Cantilever (fixed at left)" else tuple(st.session_state.kinds)
+        kinds = ("fixed",) if support == "Cantilever" else tuple(st.session_state.kinds)
 
     with st.container(border=True):
         st.subheader("Loads (downward positive)")
@@ -578,7 +592,7 @@ with left:
         moment_load_rows(ul, uf)
         st.button("Add concentrated moment", icon=":material/add:", on_click=add_load, args=("ml",), width="stretch")
 
-    with st.container(border=True):
+    with qp_area:
         st.subheader("Check a point")
         st.caption("Deflection and slope at any position x, for example the free end C.")
         for n, r in enumerate(list(st.session_state.qp), 1):
@@ -625,7 +639,7 @@ mls = [(r9(r["x"] * LF),
        for r in st.session_state.ml]
 qxs = [r9(r["x"] * LF) for r in st.session_state.qp]
 
-with drawing:
+with draw_area:
     st.subheader("Live drawing")
     if span > 0:
         two = sup != "cantilever"
@@ -639,7 +653,7 @@ with drawing:
                 st.session_state.sel = int(clicked[0]["point_index"])
             sel = st.session_state.sel
         fig = sketch(span, sup, points, udls, pos, kinds, sel, marks=[x for x in qxs if 0 <= x <= span],
-                     U=U, tris=tris, mls=mls)
+                     U=U, tris=tris, mls=mls, fe=fe)
         if two:
             st.plotly_chart(fig, key="sketch", on_select="rerun", selection_mode="points", config=CFG)
             st.segmented_control(f"Support {'AB'[sel]}: click a support in the drawing, then choose its type",
@@ -649,21 +663,23 @@ with drawing:
                        "Fixed (thick wall) also stops rotation, so the beam becomes statically indeterminate.")
         else:
             st.plotly_chart(fig, key="sketch_c", config=CFG)
-            st.caption("Cantilever: one fixed support (thick wall) at the left end.")
+            st.segmented_control("Fixed end: choose which side the wall is on", FIXED_ENDS,
+                                 default=fe.title(), key="fixed_end", on_change=set_fixed_end, width="stretch")
+            st.caption(f"Cantilever: one fixed support (thick wall) at the {fe} end.")
 
-with drawing:
+with calc_area:
     calc_top = st.button("Calculate deflection", type="primary", icon=":material/calculate:",
                          width="stretch", key="calc_top")
 calc = calc_top or calc_bottom
 
 try:
-    validate(make_beam(span, E, inertia, sup, points, udls, tris, mls, pos, kinds))
+    validate(make_beam(span, E, inertia, sup, points, udls, tris, mls, pos, kinds, fe))
 except ValueError as err:
     note = "" if ul == "m" else f" (lengths in this message are in metres; 1 {ul} = {LF:g} m)"
     st.error(f"Check your inputs: {err}{note}")
     st.stop()
 
-sig = (span, E, inertia, sup, tuple(points), tuple(udls), tuple(tris), tuple(mls), pos, kinds)
+sig = (span, E, inertia, sup, tuple(points), tuple(udls), tuple(tris), tuple(mls), pos, kinds, fe)
 if calc:
     st.session_state.snap = dict(sig=sig, method=method, support=support)
 snap = st.session_state.get("snap")
@@ -672,10 +688,10 @@ if snap is None:
     st.stop()
 if snap["sig"] != sig or snap["method"] != method:
     st.warning("Inputs changed since the last calculation. Press **Calculate deflection** to update the results.")
-span, E, inertia, sup, points, udls, tris, mls, pos, kinds = snap["sig"]  # results always use the inputs that were calculated
+span, E, inertia, sup, points, udls, tris, mls, pos, kinds, fe = snap["sig"]  # results always use the inputs that were calculated
 method, support = snap["method"], snap["support"]
 
-d = run(span, E, inertia, sup, tuple(points), tuple(udls), tuple(tris), tuple(mls), METHODS[method], pos, kinds, U)
+d = run(span, E, inertia, sup, tuple(points), tuple(udls), tuple(tris), tuple(mls), METHODS[method], pos, kinds, fe, U)
 D = convert(d, U)  # everything below is shown in the chosen units
 ex, r = D["extremes"], D["reactions"]
 dm, dn = ex["deflection_mm"]["max"], ex["deflection_mm"]["min"]
@@ -711,7 +727,7 @@ if st.session_state.qp:
         st.error(f"Every point must lie between 0 and {span / LF:.4g} {ul}.")
     else:
         pv = point_run(span, E, inertia, sup, tuple(points), tuple(udls), tuple(tris), tuple(mls),
-                       METHODS[method], pos, kinds, tuple(qxs))
+                       METHODS[method], pos, kinds, fe, tuple(qxs))
         pvD = [convert_point(p, U) for p in pv]
         for n, (p, q) in enumerate(zip(pv, pvD), 1):
             cc = st.columns(4)
@@ -726,7 +742,7 @@ if st.session_state.qp:
 t_diag, t_steps, t_val = st.tabs(["Diagrams", f"Worked solution ({method})", "Method validation"])
 with t_diag:
     pos_disp = tuple(p / LF for p in pos) if pos is not None else None
-    st.plotly_chart(deformed(D, span / LF, sup, pos_disp, kinds, pvD, U), config=CFG)
+    st.plotly_chart(deformed(D, span / LF, sup, pos_disp, kinds, pvD, U, fe), config=CFG)
     st.plotly_chart(stacked(D, U), config=CFG)
 
 with t_steps:
@@ -737,7 +753,7 @@ with t_steps:
             st.markdown(f"**{i}. {s['title']}**")
             st.text("\n".join(s["lines"]))
     info = [
-        f"Support: {support}",
+        f"Support: {support}" + (f", fixed at the {fe} end" if sup == "cantilever" else ""),
         f"Span: {span / LF:g} {ul}" + (
             " | EI = constant (unknown)" if ei else f" | E = {E * 1e9 / U['fE']:g} {ue} | I = {inertia * 1e-8 / U['fI']:g} {ui}"
         ),
